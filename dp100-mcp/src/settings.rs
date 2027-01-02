@@ -73,14 +73,24 @@ pub fn plan(now: &BasicSet, change: &Change, limits: &Limits) -> Result<BasicSet
     Ok(set)
 }
 
-/// Whether the device took `wanted`. Its own resolution is 10 mV, so allow for rounding.
-pub fn taken(wanted: &BasicSet, actual: &BasicSet) -> bool {
-    let close = |a: u16, b: u16| a.abs_diff(b) <= 10;
-    wanted.state == actual.state
-        && close(wanted.vo_set, actual.vo_set)
-        && close(wanted.io_set, actual.io_set)
-        && close(wanted.ovp_set, actual.ovp_set)
-        && close(wanted.ocp_set, actual.ocp_set)
+/// What the device did not take of `wanted`. Its own resolution is 10 mV, so allow for rounding.
+pub fn refused(wanted: &BasicSet, actual: &BasicSet) -> Vec<String> {
+    let mut refused = Vec::new();
+    if wanted.state != actual.state {
+        refused.push(format!("output: asked {:?}, still {:?}", wanted.state, actual.state));
+    }
+    for (what, wanted, actual, symbol) in [
+        ("voltage", wanted.vo_set, actual.vo_set, "V"),
+        ("current limit", wanted.io_set, actual.io_set, "A"),
+        ("over-voltage protection", wanted.ovp_set, actual.ovp_set, "V"),
+        ("over-current protection", wanted.ocp_set, actual.ocp_set, "A"),
+    ] {
+        if wanted.abs_diff(actual) > 10 {
+            let (wanted, actual) = (unit(wanted), unit(actual));
+            refused.push(format!("{what}: asked {wanted} {symbol}, still {actual} {symbol}"));
+        }
+    }
+    refused
 }
 
 /// mV to V, or mA to A.
@@ -161,7 +171,14 @@ mod tests {
     fn notices_a_change_that_was_not_taken() {
         let mut on = device();
         on.state = OutputState::On;
-        assert!(taken(&on, &on));
-        assert!(!taken(&on, &device()));
+        assert!(refused(&on, &on).is_empty());
+        assert_eq!(refused(&on, &device()), ["output: asked On, still Off"]);
+
+        let mut wanted = device();
+        (wanted.vo_set, wanted.ovp_set) = (1805, 500);
+        assert_eq!(
+            refused(&wanted, &device()),
+            ["over-voltage protection: asked 0.5 V, still 30.5 V"]
+        );
     }
 }

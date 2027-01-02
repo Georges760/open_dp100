@@ -10,12 +10,16 @@ use open_dp100::{BasicInfo, BasicSet, OpenDP100, OpenDP100Error, OutputState};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{Json, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use settings::{Change, Limits, plan, taken, unit};
+use settings::{Change, Limits, plan, refused, unit};
 
 /// Below this the USB-C input is considered unpowered (the screen still works from USB-A).
 const MIN_INPUT_MV: u16 = 4000;
-/// Time for the output to settle, or for a protection to trip, before reporting.
+/// Time given to a protection to trip after a change, before reporting.
 const SETTLE: Duration = Duration::from_millis(300);
+/// Time given to the output to follow a change, which includes its discharge.
+const FOLLOW: Duration = Duration::from_secs(2);
+/// Voltage under which a switched off output counts as discharged.
+const DISCHARGED_MV: u16 = 100;
 const MAX_LISTED_SAMPLES: usize = 600;
 
 #[derive(Parser)]
@@ -42,7 +46,8 @@ struct Server {
 
 #[derive(Serialize, schemars::JsonSchema)]
 struct Status {
-    /// Whether the output is switched on. It delivers nothing while `mode` is "off".
+    /// Whether the output is switched on, or still delivers although it is set to off. It
+    /// delivers nothing while `mode` is "off".
     output_enabled: bool,
     /// "constant_voltage", "constant_current" (the load is held at the current limit) or "off"
     mode: String,
@@ -186,7 +191,7 @@ impl Server {
                        change reaches the load immediately.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true)
     )]
-    fn configure(
+    async fn configure(
         &self,
         Parameters(request): Parameters<ConfigureRequest>,
     ) -> Result<Json<Status>, String> {
@@ -196,7 +201,8 @@ impl Server {
             ovp: request.ovp_v,
             ocp: request.ocp_a,
             output: None,
-        })?;
+        })
+        .await?;
         self.status().map(Json)
     }
 
@@ -231,21 +237,37 @@ impl Server {
             current: Some(request.current_limit_a),
             output: Some(true),
             ..Default::default()
-        })?;
+        })
+        .await?;
         tokio::time::sleep(SETTLE).await;
         self.status().map(Json)
     }
 
     #[tool(
-        description = "Switch the output OFF. The set points are kept.",
+        description = "Switch the output OFF. The set points are kept. Fails if the output is \
+                       still live, or if a voltage remains on it, after 2 s.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
     async fn output_off(&self) -> Result<Json<Status>, String> {
         // Not through plan(): switching off must work whatever the set points are.
         let mut set = self.with_device(|d| d.current_basic_set())?;
         set.state = OutputState::Off;
-        self.write(&set)?;
-        tokio::time::sleep(SETTLE).await;
+        let info = self.write(&set, |info| !live(info) && info.vout <= DISCHARGED_MV).await?;
+        if live(&info) {
+            return Err(format!(
+                "THE OUTPUT IS STILL ON ({} V, {} A) although the DP100 took the off command: \
+                 switch it off with its button, or unplug its input",
+                unit(info.vout),
+                unit(info.iout)
+            ));
+        }
+        if info.vout > DISCHARGED_MV {
+            return Err(format!(
+                "the DP100 output is off, but {} V remain on it: what is wired to it holds a \
+                 charge or is powered by something else",
+                unit(info.vout)
+            ));
+        }
         self.status().map(Json)
     }
 }
@@ -265,7 +287,7 @@ impl Server {
     fn status(&self) -> Result<Status, String> {
         let (info, set) = self.with_device(|d| Ok((d.basic_info()?, d.current_basic_set()?)))?;
         Ok(Status {
-            output_enabled: set.state == OutputState::On,
+            output_enabled: set.state == OutputState::On || live(&info),
             mode: mode(&info),
             protection: protection(&info),
             input_powered: info.vin >= MIN_INPUT_MV,
@@ -282,23 +304,71 @@ impl Server {
         })
     }
 
-    fn apply(&self, change: &Change) -> Result<(), String> {
+    async fn apply(&self, change: &Change) -> Result<(), String> {
         let now = self.with_device(|d| d.current_basic_set())?;
-        self.write(&plan(&now, change, &self.limits)?)
-    }
-
-    /// Writes the active settings and reads them back.
-    fn write(&self, set: &BasicSet) -> Result<(), String> {
-        let actual = self.with_device(|d| {
-            d.update_basic_set(set, false)?;
-            d.current_basic_set()
-        })?;
-        if !taken(set, &actual) {
+        let set = plan(&now, change, &self.limits)?;
+        let info = self.write(&set, |info| follows(&set, info)).await?;
+        if !follows(&set, &info) {
             return Err(format!(
-                "the DP100 did not take the settings: asked for {set:?}, it has {actual:?}"
+                "the DP100 took the settings but its output does not follow: asked {:?} at {} V, \
+                 measured {} V in mode {}. Call output_off if it must not stay so",
+                set.state,
+                unit(set.vo_set),
+                unit(info.vout),
+                mode(&info)
             ));
         }
         Ok(())
+    }
+
+    /// Writes the active settings, checks that the device holds them, and waits for the output
+    /// to be as `expected`. Returns the last measurement, to be checked by the caller.
+    async fn write(
+        &self,
+        set: &BasicSet,
+        expected: impl Fn(&BasicInfo) -> bool,
+    ) -> Result<BasicInfo, String> {
+        let mut info = None;
+        // Another program reading the settings at the wrong time can cancel a change, hence a
+        // second try. See SETTLE_TIME in open_dp100.
+        for attempt in 0..2 {
+            // Do not undo what was done meanwhile, above all an output switched off.
+            if attempt > 0 {
+                let actual = self.with_device(|d| d.current_basic_set())?;
+                let changed = refused(set, &actual);
+                if !changed.is_empty() {
+                    return Err(format!(
+                        "the settings were changed by something else meanwhile ({})",
+                        changed.join("; ")
+                    ));
+                }
+            }
+            let actual = self.with_device(|d| {
+                d.apply(set)?;
+                d.current_basic_set()
+            })?;
+            let refused = refused(set, &actual);
+            if !refused.is_empty() {
+                return Err(format!(
+                    "the DP100 did not take everything ({}); the rest was applied",
+                    refused.join("; ")
+                ));
+            }
+            tokio::time::sleep(SETTLE).await;
+            let start = Instant::now();
+            loop {
+                let now = self.with_device(|d| d.basic_info())?;
+                if expected(&now) {
+                    return Ok(now);
+                }
+                info = Some(now);
+                if start.elapsed() >= FOLLOW / 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Ok(info.expect("measured at least once"))
     }
 
     fn with_device<T>(
@@ -334,6 +404,25 @@ impl Server {
              access to its /dev/hidraw node (see the README)"
                 .into()
         })
+    }
+}
+
+/// Whether the output stage is running, whatever the settings say.
+fn live(info: &BasicInfo) -> bool {
+    !matches!(info.out_mode, 2 | 130)
+}
+
+/// Whether the output does what `set` asks.
+fn follows(set: &BasicSet, info: &BasicInfo) -> bool {
+    if set.state == OutputState::Off {
+        return !live(info);
+    }
+    match info.out_mode {
+        // The load sets the voltage
+        0 => true,
+        1 => info.vout.abs_diff(set.vo_set) <= 50 + set.vo_set / 100,
+        // Stopped by a protection, which the status reports
+        _ => info.work_st != 0,
     }
 }
 
@@ -419,6 +508,42 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(vout: u16, out_mode: u8, work_st: u8) -> BasicInfo {
+        BasicInfo {
+            vin: 12000,
+            vout,
+            iout: 0,
+            vo_max: 11680,
+            temp1: 250,
+            temp2: 250,
+            dc_5v: 5000,
+            out_mode,
+            work_st,
+        }
+    }
+
+    #[test]
+    fn compares_the_output_with_the_settings() {
+        let mut set = BasicSet {
+            index: 0,
+            state: OutputState::On,
+            vo_set: 2000,
+            io_set: 100,
+            ovp_set: 30500,
+            ocp_set: 5050,
+        };
+        assert!(follows(&set, &info(2004, 1, 0)));
+        assert!(follows(&set, &info(700, 0, 0)), "constant current");
+        assert!(follows(&set, &info(0, 2, 2)), "over-current protection");
+        assert!(!follows(&set, &info(0, 2, 0)), "off without a reason");
+        assert!(!follows(&set, &info(302, 1, 0)), "voltage change lost");
+
+        set.state = OutputState::Off;
+        assert!(follows(&set, &info(0, 2, 0)));
+        assert!(follows(&set, &info(0, 130, 6)), "no input");
+        assert!(!follows(&set, &info(301, 1, 0)), "off command lost");
+    }
 
     #[test]
     fn sums_up_a_measurement() {

@@ -13,7 +13,8 @@
 | `output_off` | switch the output off |
 
 `output_on` always takes the voltage and current limit, so that they show in the client's
-permission prompt. Every change is read back from the device. The output stays on when the
+permission prompt. After every change, the settings are read back and the measured output is
+checked against them: a tool fails if the output does not follow. The output stays on when the
 server stops.
 
 ## Build
