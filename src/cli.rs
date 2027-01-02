@@ -248,7 +248,7 @@ fn main() {
             if let Some(ocp) = config.ocp{
                 current_set.ocp_set = (ocp * 1000.0) as u16;
             }
-            device.update_basic_set(&current_set, false).unwrap();
+            device.apply(&current_set).unwrap();
 
         }
         _ => unreachable!(),

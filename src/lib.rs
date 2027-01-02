@@ -1,5 +1,6 @@
 use frame::{deserialize_in_frame,serialize_out_frame,Frame,Operational,FrameError};
 use hidapi::{HidApi, HidDevice};
+use std::time::Duration;
 
 pub use error::OpenDP100Error;
 pub use opcode::OpCode;
@@ -14,6 +15,15 @@ mod data;
 const VID: u16 = 0x2e3c;
 const PID: u16 = 0xaf01;
 const READ_TIME_OUT_MS : i32 =200;
+// The DP100 acknowledges a write of the settings before the output follows. Reading the
+// settings (op code 0x35) in the 10 to 20 ms after it cancels the change: they read back as
+// written, but the output stays on, or at its former voltage.
+const SETTLE_TIME : Duration = Duration::from_millis(100);
+
+// What a write of the settings applies, in the high bits of its index
+const WRITE_OUTPUT : u8 = 0x20; // voltage, current and on/off; the protections are ignored
+const WRITE_PRESET : u8 = 0x40; // the preset, with its protections, which apply at once
+const WRITE_SWITCH : u8 = 0xa0;
 
 pub struct OpenDP100{
     hid_device:HidDevice,
@@ -176,13 +186,26 @@ impl OpenDP100{
         session_impl!(self,OpCode::BasicSet,&req,BasicSet)
     }
 
+    /// Sets the voltage, the current and on/off. The DP100 ignores the protections here, see
+    /// `update_protections`.
     pub fn update_basic_set(&self,set_req:&BasicSet,switch:bool)->Result<(),OpenDP100Error>{
+        self.write_basic_set(set_req, if switch {WRITE_SWITCH} else {WRITE_OUTPUT})
+    }
+
+    /// Sets the protections, and saves the whole of `set_req` as its preset. The other values
+    /// must be the present ones: they are stored without reaching the output.
+    pub fn update_protections(&self,set_req:&BasicSet)->Result<(),OpenDP100Error>{
+        self.write_basic_set(set_req, WRITE_PRESET)
+    }
+
+    fn write_basic_set(&self,set_req:&BasicSet,flag:u8)->Result<(),OpenDP100Error>{
         let mut set = (*set_req).clone();
-        set.index = {if switch {0xa0} else {0x20}} + set.index;
+        set.index = flag + set.index;
 
         let req: Frame = Frame::new(OpCode::BasicSet, &set.to_data());
         let r = session_impl!(self,OpCode::BasicSet,&req,OperationResult);
-        
+        std::thread::sleep(SETTLE_TIME);
+
         match r {
             Ok(ok) => {
                 match ok.result {
@@ -215,10 +238,66 @@ impl OpenDP100 {
         Ok(())
     }
     
+    /// Applies all of `set`, protections included, to the active settings.
+    pub fn apply(&self,set:&BasicSet) -> Result<(),OpenDP100Error>{
+        let now = self.current_basic_set()?;
+        let (before, after) = protection_writes(&now, set);
+        if let Some(protections) = before {
+            self.update_protections(&protections)?;
+        }
+        self.update_basic_set(set, false)?;
+        if let Some(protections) = after {
+            self.update_protections(&protections)?;
+        }
+        Ok(())
+    }
+
     pub fn switch_config(&self,idx:usize) -> Result<(),OpenDP100Error>{
         let config_set = self.basic_set(idx)?;
         self.update_basic_set(&config_set, true)?;
         Ok(())
     }
 
+}
+
+/// The writes of the protections to do before and after the one of the output, so that a
+/// protection never trips on the way from `now` to `set`.
+fn protection_writes(now:&BasicSet,set:&BasicSet) -> (Option<BasicSet>,Option<BasicSet>){
+    let mut raised = now.clone();
+    raised.ovp_set = now.ovp_set.max(set.ovp_set);
+    raised.ocp_set = now.ocp_set.max(set.ocp_set);
+
+    let differ = |a:&BasicSet,b:&BasicSet| a.ovp_set != b.ovp_set || a.ocp_set != b.ocp_set;
+    let after = if differ(&raised, set) {Some(set.clone())} else {None};
+    let before = if differ(now, &raised) {Some(raised)} else {None};
+    (before, after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(vo_set:u16,ovp_set:u16,ocp_set:u16) -> BasicSet {
+        BasicSet { index: 0, state: OutputState::On, vo_set, io_set: 100, ovp_set, ocp_set }
+    }
+
+    #[test]
+    fn protections_are_not_written_when_unchanged() {
+        let (before, after) = protection_writes(&set(3000, 5000, 1000), &set(4000, 5000, 1000));
+        assert!(before.is_none() && after.is_none());
+    }
+
+    #[test]
+    fn protections_are_raised_before_the_output_and_lowered_after() {
+        // the voltage goes up, the other protection goes down
+        let (before, after) = protection_writes(&set(3000, 5000, 1000), &set(12000, 15000, 500));
+        let before = before.unwrap();
+        assert_eq!((before.vo_set, before.ovp_set, before.ocp_set), (3000, 15000, 1000));
+        let after = after.unwrap();
+        assert_eq!((after.vo_set, after.ovp_set, after.ocp_set), (12000, 15000, 500));
+
+        let (before, after) = protection_writes(&set(12000, 15000, 1000), &set(3000, 5000, 1000));
+        assert!(before.is_none());
+        assert_eq!(after.unwrap().vo_set, 3000);
+    }
 }

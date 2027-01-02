@@ -194,7 +194,8 @@ index=80,to query activated one
 | ovp_set | uint16 |      |
 | ocp_set | int16  |      |
 
-index=20,modify the set
+index=20,modify the set (voltage, current and state only: ovp_set and ocp_set are ignored)
+index=40,save the set, ovp_set and ocp_set apply at once (the other values are stored but do not reach the output)
 index=80,set as activated
 index=a0,modify the set,set as activated
 
@@ -204,6 +205,10 @@ The Device reply as
 | 名称    | 类型   |      |
 | ------- | ------ | ---- |
 | result   | uint8  | 1 = ok |
+
+The reply comes before the output follows. Do not send a query of the `Basic Set` in the 20 ms
+after a set: it cancels the change (seen on firmware 1.4). The new values are read back, but the
+output stays on, or at its former voltage. `BASIC_INFO` is safe and tells what the output does.
 
 
 ### 0×40 SYSTEM_INFO
